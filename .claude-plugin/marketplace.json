@@ -1,0 +1,14 @@
+{
+  "name": "local-llm-worker-kit",
+  "description": "Marketplace for the local-worker plugin",
+  "owner": {
+    "name": "25thDivision"
+  },
+  "plugins": [
+    {
+      "name": "local-worker",
+      "source": "./plugins/local-worker",
+      "description": "Delegate work from a running Claude Code session to workers on your own LLM servers"
+    }
+  ]
+}
