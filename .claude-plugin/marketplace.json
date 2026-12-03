@@ -8,7 +8,7 @@
     {
       "name": "local-worker",
       "source": "./plugins/local-worker",
-      "description": "Delegate work from a running Claude Code session to workers on your own LLM servers"
+      "description": "Delegate work from a running agent session to workers on your own LLM servers"
     }
   ]
 }

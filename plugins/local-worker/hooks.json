@@ -1,0 +1,23 @@
+{
+  "local-worker": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/guard.sh pretooluse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./hooks/guard.sh session-start",
+        "timeout": 10
+      }
+    ]
+  }
+}

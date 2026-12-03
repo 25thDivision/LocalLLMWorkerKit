@@ -1,6 +1,6 @@
 {
   "name": "local-worker",
-  "description": "Delegate work from a running Claude Code session to workers on your own LLM servers",
+  "description": "Delegate work from a running agent session to workers on your own LLM servers",
   "version": "0.1.0",
   "author": {
     "name": "25thDivision"

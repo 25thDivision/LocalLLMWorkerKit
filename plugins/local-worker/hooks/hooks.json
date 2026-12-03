@@ -1,5 +1,5 @@
 {
-  "description": "local-worker: block a second main while this session's pool lives, stop the pool at session end, and ask once after /clear",
+  "description": "local-worker for Claude Code and Codex: block a second main while this session's pool lives, stop the pool at session end, and ask once after /clear",
   "hooks": {
     "PreToolUse": [
       {
@@ -29,7 +29,7 @@
           {
             "type": "command",
             "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh\" session-end",
-            "timeout": 10
+            "timeout": 3
           }
         ]
       }

@@ -10,7 +10,7 @@ from pool_fixture import BIN, PLUGIN, PoolFixture
 from _worker_pool import identity
 
 HOOKS = PLUGIN / 'hooks/hooks.json'
-# A stand-in for a running Claude Code session: a process named claude that runs what it is told, as its child.
+# A stand-in for a running session: a process named after its client (claude by default) that runs what it is told, as its child.
 SESSION = "#!" + sys.executable + "\nimport json,subprocess,sys\nfor line in sys.stdin:\n    job=json.loads(line)\n    r=subprocess.run(job['argv'],input=job['input'],capture_output=True,text=True,env=job['env'],cwd=job['cwd'])\n    print(json.dumps({'code':r.returncode,'out':r.stdout,'err':r.stderr}),flush=True)\n"
 DENIED_COMMANDS = ['claude', 'claude -p hi', 'cd /tmp && claude --resume', 'FOO=1 claude -p x', '/usr/local/bin/claude -p x', 'nohup claude -p x &', 'env A=1 claude', 'exec claude', 'timeout 60 claude -p x', "bash -c 'claude -p x'", 'echo hi | claude -p', 'echo $(claude -p x)', 'ls\nclaude -p x', 'true; claude']
 PASSED_COMMANDS = ['ls -la', 'grep -rn claude .', 'ls ~/.claude', 'cat claude.md', 'git log --grep=claude', 'echo claude', 'echo "run claude later"', 'git commit -m "claude"', 'which claude', 'cd ~/claude-local-worker-kit && ls', 'llm-worker pool show', 'worker-task status t-0123']
@@ -18,13 +18,13 @@ PASSED_COMMANDS = ['ls -la', 'grep -rn claude .', 'ls ~/.claude', 'cat claude.md
 
 class Session:
 
-    def __init__(self, fixture, name):
+    def __init__(self, fixture, name, program='claude'):
         folder = fixture.root / name
         folder.mkdir()
-        (folder / 'claude').write_text(SESSION)
-        (folder / 'claude').chmod(0o755)
+        (folder / program).write_text(SESSION)
+        (folder / program).chmod(0o755)
         self.fixture = fixture
-        self.process = subprocess.Popen([str(folder / 'claude')], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=fixture.env, start_new_session=True)
+        self.process = subprocess.Popen([str(folder / program)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=fixture.env, start_new_session=True)
         fixture.children.append(self.process)
         self.pid = self.process.pid
 
@@ -102,7 +102,8 @@ class Hooks(PoolFixture):
             self.assertEqual(entry['type'], 'command')
             self.assertTrue(entry['command'].startswith('"${CLAUDE_PLUGIN_ROOT}/hooks/'), entry['command'])
             self.assertNotIn('args', entry)
-        self.assertTrue(5 <= end['hooks'][0]['timeout'] <= 60)
+        # Codex reads this file too and allows a session-end hook three seconds at most.
+        self.assertTrue(1 <= end['hooks'][0]['timeout'] <= 3)
 
     def test_a_second_main_and_team_tools_are_blocked_while_the_pool_lives(self):
         self.start(self.main)
