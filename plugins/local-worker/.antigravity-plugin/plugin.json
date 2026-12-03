@@ -3,7 +3,7 @@
   "name": "local-worker",
   "displayName": "Local Worker",
   "description": "Delegate work from a running agent session to workers on your own LLM servers",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "author": {
     "name": "25thDivision"
   }
