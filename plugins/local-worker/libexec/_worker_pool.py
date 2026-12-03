@@ -297,11 +297,26 @@ def stored_pools():
             continue
     return result
 
-def pools_for(who, project=None):
-    """Owned pools without a STOP file whose recorded main is who, optionally limited to one project."""
+def inside(folder, project):
+    """True when folder (default: the current folder) is the project folder or lies under it."""
+    try:
+        here = (Path(folder) if folder else Path.cwd()).resolve()
+    except OSError:
+        return False
+    project = Path(project)
+    return here == project or project in here.parents
+
+def pools_for(who, project=None, cwd=None):
+    """Owned pools without a STOP file whose recorded main is who, optionally limited to one project.
+
+    Codex can run the commands of all its sessions under one long-lived process, so the process alone
+    does not tell its sessions apart: a Codex pool is this session's pool only when cwd (default: the
+    current folder) is inside the pool's project. Sessions in one project share that project's pool."""
     result = []
     for folder, data in stored_pools():
         if (folder / 'STOP').exists() or data.get('main_process') != who:
+            continue
+        if data.get('kind') == 'codex' and not inside(cwd, data.get('project', '')):
             continue
         if project is not None and data.get('project') != str(project):
             continue
@@ -344,7 +359,7 @@ def pool_start(args):
     who = find_main(args.main_pid)
     kind = session_name(who['pid']) or 'claude'
     project = repository_root(args.project)
-    matches = pools_for(who, project)
+    matches = pools_for(who, project, project)
     if matches:
         folder, data = matches[-1]
         print(json.dumps(pool_result(folder, data, True), ensure_ascii=False))

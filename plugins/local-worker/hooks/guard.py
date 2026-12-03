@@ -30,11 +30,14 @@ def payload():
     return data if isinstance(data, dict) else None
 
 
-def live_pools(pool):
-    """Live pools whose recorded main is the nearest session ancestor of this hook, oldest first."""
+def live_pools(pool, data):
+    """Live pools whose recorded main is the nearest session ancestor of this hook, oldest first.
+
+    The session's folder in the payload tells apart Codex sessions that share one process."""
+    cwd = data.get('cwd')
     try:
         who = pool.find_main()
-        return pool.pools_for(who)
+        return pool.pools_for(who, cwd=cwd if isinstance(cwd, str) and cwd else None)
     except Exception:
         return []
 
@@ -278,7 +281,7 @@ def starts_main(text, depth=0):
 
 
 def pretooluse(data, pool):
-    pools = live_pools(pool)
+    pools = live_pools(pool, data)
     if not pools:
         return
     newest = pools[-1][1]
@@ -302,7 +305,7 @@ def session_end(data, pool):
     if data.get('reason') == 'clear':
         return
     folders = []
-    for folder, _ in live_pools(pool):
+    for folder, _ in live_pools(pool, data):
         folders.append(folder)
     session_id = data.get('session_id')
     if isinstance(session_id, str) and session_id:
@@ -323,10 +326,20 @@ def session_start(data, pool):
     root_id = data.get('rootConversationId')
     if root_id and root_id != data.get('conversationId'):
         return
-    pools = live_pools(pool)
+    pools = live_pools(pool, data)
     if not pools:
         return
     info = pools[-1][1]
+    if info.get('kind') == 'codex':
+        # Codex ends the session when a conversation is cleared and gives no reason that tells the two
+        # apart, so its pool does not outlive a clear: stop it here as well and say so, without asking.
+        for folder, _ in pools:
+            try:
+                pool.stop(folder)
+            except (OSError, ValueError, KeyError):
+                pass
+        emit({'systemMessage': 'local-worker: the worker pool was stopped because the conversation was cleared; start it again with the start skill of the local-worker plugin.'})
+        return
     root = Path(__file__).resolve().parent.parent
     pool_id = info['pool_id']
     task_command = info.get('task_command') or str(root / 'bin/llm-worker')

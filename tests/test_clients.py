@@ -68,8 +68,9 @@ class Clients(PoolFixture):
         wrapper = 'exec -a codex-linux-sandbox "$0" -c \'"$@"; exit $?\' sh "$@"'
         return session.run(['bash', '-c', wrapper, helper, *argv], text, env, cwd)
 
-    def shared_hook(self, event, payload, session, env=None):
-        """Run what hooks/hooks.json declares for this event, the way Claude Code and Codex do; one result per command."""
+    def shared_hook(self, event, payload, session, env=None, cwd=None):
+        """Run what hooks/hooks.json declares for this event, the way Claude Code and Codex do (from the session's folder); one result per command."""
+        cwd = cwd or self.repo
         key = payload.get('tool_name') or payload.get('source') or payload.get('reason')
         env = dict(env or self.env, CLAUDE_PLUGIN_ROOT=str(PLUGIN), PLUGIN_ROOT=str(PLUGIN))
         results = []
@@ -78,12 +79,12 @@ class Clients(PoolFixture):
             if matcher not in ('', '*') and key not in matcher.split('|'):
                 continue
             for entry in group['hooks']:
-                text = json.dumps(dict(payload, hook_event_name=event, cwd=str(self.repo), transcript_path=None, model='gpt-test'))
-                results.append(session.run(['bash', '-c', entry['command']], text, env))
+                text = json.dumps(dict(payload, hook_event_name=event, cwd=str(cwd), transcript_path=None, model='gpt-test'))
+                results.append(session.run(['bash', '-c', entry['command']], text, env, cwd))
         return results
 
-    def shared_tool(self, session, name, env=None, **tool_input):
-        (r,) = self.shared_hook('PreToolUse', dict(session_id='sess-1', turn_id='turn-1', tool_name=name, tool_use_id='call_1', tool_input=tool_input, permission_mode='default'), session, env)
+    def shared_tool(self, session, name, env=None, cwd=None, **tool_input):
+        (r,) = self.shared_hook('PreToolUse', dict(session_id='sess-1', turn_id='turn-1', tool_name=name, tool_use_id='call_1', tool_input=tool_input, permission_mode='default'), session, env, cwd)
         self.assertEqual(r['code'], 0, r)
         return r['out']
 
@@ -236,18 +237,67 @@ class Clients(PoolFixture):
         (r,) = self.shared_hook('SessionStart', dict(session_id='s', source='clear'), session)
         self.assertEqual((r['code'], r['out']), (0, ''), r)
         data = self.start(session)
-        (r,) = self.shared_hook('SessionStart', dict(session_id='s', source='clear'), session)
-        answer = json.loads(r['out'])
-        context = answer['hookSpecificOutput']['additionalContext']
-        for text in (data['pool_id'], data['task_command'], str(PLUGIN / 'prompts/orchestrator.md'), 'ask the user once', 'Native delegation mode: selective'):
-            self.assertIn(text, context)
-        self.assertNotIn('/local-worker:', context)
-        self.assertIn('local-worker', answer['systemMessage'])
         # Codex gives no reason but "other" when a session ends.
         (r,) = self.shared_hook('SessionEnd', dict(session_id='s', reason='other'), session)
         self.assertEqual((r['code'], r['out']), (0, ''), r)
         self.assertTrue((Path(data['pool_dir']) / 'STOP').exists())
         self.wait_for(lambda: not self.live(data['pool_dir']))
+        # Clearing a conversation ends the session in Codex, so the pool does not outlive it: no question, one notice.
+        data = self.start(session)
+        (r,) = self.shared_hook('SessionStart', dict(session_id='s', source='clear'), session)
+        self.assertEqual(r['code'], 0, r)
+        answer = json.loads(r['out'])
+        self.assertEqual(list(answer), ['systemMessage'])
+        self.assertIn('local-worker', answer['systemMessage'])
+        self.assertIn('stopped', answer['systemMessage'])
+        self.assertNotIn('\n', answer['systemMessage'])
+        self.assertTrue((Path(data['pool_dir']) / 'STOP').exists())
+        self.wait_for(lambda: not self.live(data['pool_dir']))
+
+    def test_codex_sessions_that_share_one_process_are_told_apart_by_project(self):
+        # One long-lived codex process runs the commands of every Codex session on the machine.
+        daemon = self.session('codex')
+        other = self.root / 'other project'
+        (other / 'sub').mkdir(parents=True)
+        (other / 'file.txt').write_text('x')
+        self.call('git', 'init', '-q', cwd=other)
+        self.call('git', 'add', 'file.txt', cwd=other)
+        self.call('git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@local', 'commit', '-qm', 'base', cwd=other)
+        (self.repo / 'sub').mkdir()
+        outside = self.root / 'no project'
+        outside.mkdir()
+        first = self.start(daemon)
+        # A session in another project, or in no project, neither sees the pool nor is held to its rules.
+        for folder in (other, other / 'sub', outside):
+            r = daemon.run([CHECK, 'status'], cwd=folder)
+            self.assertIn('pool: none', r['out'], folder)
+            self.assertNotIn('ERROR', r['out'], folder)
+            self.assertEqual(self.shared_tool(daemon, 'Bash', cwd=folder, command='claude -p x'), '', folder)
+            self.assertEqual(daemon.run([BIN / 'llm-worker', 'pool', 'show'], cwd=folder)['code'], 1, folder)
+        # Sessions in the same project, also from a subfolder, share the pool.
+        for folder in (self.repo, self.repo / 'sub'):
+            self.assertIn('pool: running ' + first['pool_id'], daemon.run([CHECK, 'status'], cwd=folder)['out'], folder)
+            self.assertSharedDenied(self.shared_tool(daemon, 'Bash', cwd=folder, command='claude -p x'), folder)
+        # The other project gets a pool of its own, and starting again there reuses it from any folder.
+        r = daemon.run([BIN / 'llm-worker', 'pool', 'start', '-C', other, '-w', '1'], cwd=other)
+        second = json.loads(r['out'])
+        self.assertNotEqual(second['pool_id'], first['pool_id'])
+        self.assertFalse(second['reused'])
+        again = json.loads(daemon.run([BIN / 'llm-worker', 'pool', 'start', '-C', other, '-w', '1'], cwd=outside)['out'])
+        self.assertEqual((again['pool_id'], again['reused']), (second['pool_id'], True))
+        self.assertIn('pool: running ' + second['pool_id'], daemon.run([CHECK, 'status'], cwd=other / 'sub')['out'])
+        # Ending a session in one project leaves the other project's pool alone.
+        (r,) = self.shared_hook('SessionEnd', dict(session_id='s', reason='other'), daemon, cwd=other)
+        self.assertEqual(r['code'], 0, r)
+        self.assertTrue((Path(second['pool_dir']) / 'STOP').exists())
+        self.assertFalse((Path(first['pool_dir']) / 'STOP').exists())
+        self.assertEqual(json.loads(daemon.run([BIN / 'llm-worker', 'pool', 'stop'], cwd=outside)['out']), {'stopped': []})
+        self.assertEqual(json.loads(daemon.run([BIN / 'llm-worker', 'pool', 'stop'], cwd=self.repo / 'sub')['out']), {'stopped': [first['pool_id']]})
+        # Claude Code and agy have one process per session, so the folder does not matter there.
+        for program in ('claude', 'agy'):
+            session = self.session(program)
+            data = self.start(session)
+            self.assertIn('pool: running ' + data['pool_id'], session.run([CHECK, 'status'], cwd=outside)['out'], program)
 
     def test_agy_blocks_through_its_own_file_and_answers_in_its_own_format(self):
         session = self.session('agy')
