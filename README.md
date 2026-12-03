@@ -38,6 +38,21 @@ agy plugin install https://github.com/25thDivision/LocalLLMWorkerKit
 ```
 - agy는 기본 설정에서 셸 명령을 돌리기 전에 승인을 묻습니다. 시작 스킬은 점검, 서버 확인, 풀 시작을 각각 명령으로 돌리므로 여러 번 묻습니다.
 - agy의 Orchestrator 모델(계획 모델과 실행 모델을 나눠 쓰는 선택지)에서는 확인하지 않았습니다.
+# 업데이트
+- 시작 스킬은 풀을 띄우기 전에 GitHub에 올라 있는 이 플러그인의 최신 버전을 한 번 읽습니다.
+- 새 버전이 있으면 점검 결과의 `UPDATE:` 줄이 그 버전과 업데이트 명령을 알려 줍니다. 풀은 그대로 뜹니다.
+- 설치된 버전이 지원하는 최소 버전보다 낮으면 풀을 띄우지 않고 업데이트하라고 알립니다. 심각한 문제를 고친 판이 나왔을 때만 최소 버전을 올립니다.
+- GitHub에 닿지 않으면 확인을 건너뛰고 평소처럼 시작합니다. 확인을 끄려면 클라이언트를 띄우기 전에 환경변수 `LLM_WORKER_RELEASE_URL` 을 빈 값으로 둡니다.
+업데이트 명령은 터미널에서 칩니다. 끝나면 세션을 다시 엽니다.
+```bash
+# Claude Code
+claude plugin marketplace update local-llm-worker-kit && claude plugin update local-worker@local-llm-worker-kit
+# Codex
+codex plugin marketplace upgrade local-llm-worker-kit && codex plugin add local-worker@local-llm-worker-kit
+# agy
+agy plugin install https://github.com/25thDivision/LocalLLMWorkerKit
+```
+- Claude Code는 `/plugin` 의 Marketplaces 탭에서 이 마켓플레이스의 자동 업데이트를 켜 두면 새 버전을 스스로 받습니다. 기본은 꺼져 있습니다.
 # 처음 쓸 때
 1. 위의 설치를 마칩니다.
 2. 일할 프로젝트 폴더에서 세션을 엽니다. 폴더는 커밋이 하나 이상 있는 Git 저장소여야 합니다. 워커의 작업 폴더가 커밋에서 만들어지기 때문입니다.

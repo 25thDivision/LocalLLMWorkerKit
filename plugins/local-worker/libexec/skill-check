@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import urllib.request
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -22,6 +23,8 @@ import _worker_pool
 
 BIN = HERE.parent / 'bin'
 ACTIVE = {'queued', 'running', 'verifying'}
+RELEASE_TIMEOUT = 3
+RELEASE_BYTES = 65536
 WARNING_NAMES = [
     'ANTHROPIC_API_KEY',
     'ANTHROPIC_AUTH_TOKEN',
@@ -245,6 +248,88 @@ def probe_lines(selected, servers):
             for server in dict.fromkeys(selected) for model in models[server]]
 
 
+def release_version(value):
+    """A comparable tuple of integers for a dotted version such as '1.0.1'; None when the value is not one."""
+    if isinstance(value, str) and re.fullmatch(r'[0-9]+(\.[0-9]+)*', value):
+        return tuple(int(part) for part in value.split('.'))
+    return None
+
+
+def installed_release():
+    """The release.json that came with the installed copy; None when it cannot be read."""
+    try:
+        data = json.loads((HERE.parent / 'release.json').read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def published_release(address):
+    """The published release.json at this address as a table; None when it is unreachable, oversized or broken."""
+    if not isinstance(address, str) or not address.startswith(('https://', 'http://', 'file://')):
+        return None
+    try:
+        with urllib.request.urlopen(address, timeout=RELEASE_TIMEOUT) as response:
+            body = response.read(RELEASE_BYTES)
+            longer = len(body) >= RELEASE_BYTES and response.read(1)
+    except Exception:
+        return None
+    if longer:
+        return None
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def session_client():
+    """The client this session runs under: claude, codex or agy."""
+    try:
+        return _worker_pool.session_name(_worker_pool.find_main()['pid']) or 'claude'
+    except Exception:
+        return 'claude'
+
+
+def update_command(published, installed, client):
+    """The update command for this client: the published one when it is a plain single line, else the installed one."""
+    for table in (published.get('update'), installed.get('update')):
+        command = table.get(client) if isinstance(table, dict) else None
+        if isinstance(command, str) and 1 <= len(command) <= 300 and all(' ' <= character != '\x7f' for character in command):
+            return command
+    return None
+
+
+def update_lines():
+    """(UPDATE notice lines, ERROR line) from the published release file; quiet when the check cannot run."""
+    address = os.environ.get('LLM_WORKER_RELEASE_URL')
+    if address == '':
+        return [], None
+    try:
+        installed = installed_release()
+        published = published_release(installed.get('source') if address is None else address) if installed is not None else None
+        if published is None:
+            return [], None
+        version = release_version(installed.get('version'))
+        if version is None:
+            return [], None
+        lines = []
+        error = None
+        newest = release_version(published.get('version'))
+        if newest is not None and newest > version:
+            lines = ['UPDATE: local-worker ' + published['version'] + ' is available (installed ' + installed['version'] + ')']
+            command = update_command(published, installed, session_client())
+            if command is not None:
+                lines.append('UPDATE: to update, run in a terminal: ' + command)
+        minimum = release_version(published.get('minimum'))
+        if minimum is not None and minimum > version:
+            error = ('ERROR: local-worker ' + installed['version'] + ' is older than the minimum supported version '
+                     + published['minimum'] + '; update the plugin and start the pool again')
+        return lines, error
+    except Exception:
+        return [], None
+
+
 def start_lines(argv):
     lines = ['LOCAL-WORKER START CHECK']
     session, project_dir, forwarded, invocation_error = parse_start(argv)
@@ -281,6 +366,8 @@ def start_lines(argv):
 
     lines.extend(warning_lines())
 
+    updates, version_error = ([], None) if pool is not None else update_lines()
+
     errors = []
     if registry_error:
         errors.append(registry_error)
@@ -305,6 +392,9 @@ def start_lines(argv):
             workers, max_workers, backends, native, probe, argument_error = validate_arguments(forwarded, names)
             if argument_error:
                 errors.append('ERROR: ' + argument_error)
+    if version_error:
+        errors.append(version_error)
+    lines.extend(updates)
     lines.extend(errors)
 
     if pool is None and not errors:
