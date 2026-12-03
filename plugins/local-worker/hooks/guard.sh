@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # local-worker plugin hooks: a cheap shell gate, then guard.py for the decisions.
-# Claude Code gives a JSON object on stdin and reads stdout; printing nothing and
-# exiting 0 means "no opinion, carry on". This script always exits 0.
+# Claude Code and Codex run this as "${CLAUDE_PLUGIN_ROOT}/hooks/guard.sh" <event>,
+# agy runs it as ./hooks/guard.sh <event> from the plugin folder. Both give a JSON
+# object on stdin and read stdout; printing nothing and exiting 0 means "no opinion,
+# carry on". This script always exits 0.
 
 # Worker sessions and mains started by the older launcher enforce their own rules.
 if [[ ${LLM_TASK_MANAGED:-} == 1 || ${LLM_MAIN_MANAGED_DELEGATION:-} == 1 ]]; then
@@ -28,7 +30,7 @@ case $event in
         pid=$PPID
         found=
         steps=0
-        while (( pid > 1 && steps < 40 )); do
+        while (( pid > 0 && steps < 40 )); do
             steps=$((steps + 1))
             stat=
             { IFS= read -r stat < "/proc/$pid/stat"; } 2>/dev/null
@@ -42,13 +44,14 @@ case $event in
             rest=${rest# }
             rest=${rest#* }
             ppid=${rest%% *}
-            if [[ $comm == claude ]]; then
+            if [[ $comm == claude || $comm == codex || $comm == agy ]]; then
                 found=$pid
                 break
             fi
             word=
             IFS= read -r -d '' word 2>/dev/null < "/proc/$pid/cmdline"
-            if [[ ${word##*/} == claude ]]; then
+            base=${word##*/}
+            if [[ $base == claude || $base == codex || $base == agy ]]; then
                 found=$pid
                 break
             fi

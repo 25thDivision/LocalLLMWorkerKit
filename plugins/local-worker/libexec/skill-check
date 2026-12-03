@@ -11,6 +11,7 @@ sys.dont_write_bytecode = True
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 
 HERE = Path(__file__).resolve().parent
@@ -49,19 +50,32 @@ def warning_lines():
             for name in sorted(WARNING_NAMES) if os.environ.get(name)]
 
 
+def ancestor_line():
+    """'ancestors: name(pid) ...' for the processes above this command, nearest first."""
+    try:
+        chain = _worker_pool.ancestors()
+    except Exception:
+        return None
+    if not chain:
+        return None
+    return 'ancestors: ' + ' '.join((re.sub(r'\s+', '_', name) or '_') + '(' + str(pid) + ')' for name, pid in chain)
+
+
 def current_pool():
-    """(folder, pool.json data) for the newest live pool of the nearest claude ancestor, or (None, reason)."""
+    """(folder, pool.json data, extra lines) for the newest live pool of the nearest session ancestor, or (None, reason, extra)."""
     try:
         who = _worker_pool.find_main()
+    except _worker_pool.MainInSandbox as error:
+        return None, str(error), ancestor_line()
     except _worker_pool.MainNotFound:
-        return None, 'no claude ancestor process was found; run this skill from a Claude Code session'
+        return None, 'no claude, codex or agy session process was found above this command; run it from a session of one of them', ancestor_line()
     except Exception as error:
-        return None, 'could not inspect running pools: ' + str(error)
+        return None, 'could not inspect running pools: ' + str(error), None
     try:
         matches = _worker_pool.pools_for(who)
     except Exception as error:
-        return None, 'could not read pool state: ' + str(error)
-    return (matches[-1] if matches else None), None
+        return None, 'could not read pool state: ' + str(error), None
+    return (matches[-1] if matches else None), None, None
 
 
 def purpose_text(value):
@@ -257,7 +271,7 @@ def start_lines(argv):
                      for server in servers]
         lines.append('servers: ' + '; '.join(described))
 
-    pool, main_error = current_pool()
+    pool, main_error, main_extra = current_pool()
     if pool is not None:
         folder, data = pool
         lines.append('pool: ' + pool_line(data))
@@ -271,11 +285,13 @@ def start_lines(argv):
     if registry_error:
         errors.append(registry_error)
     elif servers is not None and not servers:
-        errors.append('ERROR: no server is registered; register one with llm-backend add NAME --url URL --model MODEL')
+        errors.append('ERROR: no server is registered; register one with ' + str(BIN / 'llm-backend') + ' add NAME --url URL --model MODEL')
     if git_error:
         errors.append(git_error)
     if main_error:
         errors.append('ERROR: ' + main_error)
+        if main_extra:
+            errors.append(main_extra)
 
     workers = None
     max_workers = None
@@ -318,11 +334,13 @@ def start_lines(argv):
 
 def status_lines(argv):
     lines = ['LOCAL-WORKER STATUS']
-    pool, error = current_pool()
+    pool, error, extra = current_pool()
     if pool is None:
         lines.append('pool: none')
         if error:
             lines.append('ERROR: ' + error)
+        if extra:
+            lines.append(extra)
         return lines
     folder, data = pool
     lines.append('pool: ' + pool_line(data))
@@ -334,11 +352,13 @@ def status_lines(argv):
 
 def stop_lines(argv):
     lines = ['LOCAL-WORKER STOP CHECK']
-    pool, error = current_pool()
+    pool, error, extra = current_pool()
     if pool is None:
         lines.append('pool: none')
         if error:
             lines.append('ERROR: ' + error)
+        if extra:
+            lines.append(extra)
         return lines
     folder, data = pool
     lines.append('pool: ' + pool_line(data))

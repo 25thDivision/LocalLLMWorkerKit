@@ -1,8 +1,9 @@
 """Plugin-wide hooks for the local-worker plugin.
 
-Runs in every Claude Code session on a machine where the plugin is enabled, so it
-must cost almost nothing in sessions without a pool and must never break one. On
-any error it prints nothing and exits 0.
+Runs in every Claude Code, Codex and agy session on a machine where the plugin is
+enabled, so it must cost almost nothing in sessions without a pool and must never
+break one. It answers in the payload and answer shape of the client that sent the
+payload. On any error it prints nothing and exits 0.
 """
 import json
 from pathlib import Path
@@ -11,6 +12,7 @@ import sys
 
 WRAPPERS = {'env', 'exec', 'nohup', 'command', 'time', 'setsid', 'nice', 'timeout'}
 SHELLS = {'bash', 'sh', 'zsh'}
+AGENTS = ('claude', 'codex', 'agy')
 DURATION = re.compile(r'[0-9]+(?:\.[0-9]+)?[smhd]?')
 
 
@@ -29,7 +31,7 @@ def payload():
 
 
 def live_pools(pool):
-    """Live pools whose recorded main is the nearest claude ancestor of this hook, oldest first."""
+    """Live pools whose recorded main is the nearest session ancestor of this hook, oldest first."""
     try:
         who = pool.find_main()
         return pool.pools_for(who)
@@ -41,8 +43,27 @@ def emit(value):
     print(json.dumps(value, ensure_ascii=False))
 
 
-def deny(reason):
-    emit({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': reason}})
+def agy_payload(data):
+    """agy marks every payload with hookEventName; Claude Code and Codex share the other shape."""
+    return 'hookEventName' in data
+
+
+def deny(data, reason):
+    if agy_payload(data):
+        emit({'decision': 'deny', 'reason': reason})
+    else:
+        emit({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': reason}})
+
+
+def tool_call(data):
+    """(tool name, arguments) in the payload shape of the client that sent it."""
+    if agy_payload(data):
+        call = data.get('toolCall')
+        call = call if isinstance(call, dict) else {}
+        name, arguments = call.get('name'), call.get('args')
+    else:
+        name, arguments = data.get('tool_name'), data.get('tool_input')
+    return (name if isinstance(name, str) else ''), (arguments if isinstance(arguments, dict) else {})
 
 
 def is_assignment(word):
@@ -230,13 +251,13 @@ def words(segment):
     return result
 
 
-def starts_claude(text, depth=0):
-    """True when some simple command in this shell text has the command word claude."""
+def starts_main(text, depth=0):
+    """True when some simple command in this shell text has an agent session (claude, codex or agy) as its command word."""
     if depth > 5 or not isinstance(text, str):
         return False
     outer, inner = nested(text)
     for piece in inner:
-        if starts_claude(piece, depth + 1):
+        if starts_main(piece, depth + 1):
             return True
     for segment in segments(outer):
         tokens = words(segment)
@@ -244,13 +265,13 @@ def starts_claude(text, depth=0):
         if word is None:
             continue
         base = word.rsplit('/', 1)[-1]
-        if base == 'claude':
+        if base in AGENTS:
             return True
         if base in SHELLS and at + 1 < len(tokens):
             rest = tokens[at + 1:]
             for offset, token in enumerate(rest):
                 if token == '-c' and offset + 1 < len(rest):
-                    if starts_claude(rest[offset + 1], depth + 1):
+                    if starts_main(rest[offset + 1], depth + 1):
                         return True
                     break
     return False
@@ -261,21 +282,20 @@ def pretooluse(data, pool):
     if not pools:
         return
     newest = pools[-1][1]
-    name = data.get('tool_name')
-    tool_input = data.get('tool_input')
-    if not isinstance(tool_input, dict):
-        tool_input = {}
+    name, arguments = tool_call(data)
     if name in ('Workflow', 'TeamCreate'):
-        deny('local-worker: ' + name + " is blocked while this session's worker pool is running. Delegate the work with worker-task, or stop the pool first with /local-worker:stop.")
+        deny(data, 'local-worker: ' + name + " is blocked while this session's worker pool is running. Delegate the work with worker-task, or stop the pool first with the stop skill of the local-worker plugin.")
         return
-    if name in ('Agent', 'Task'):
+    if name in ('Agent', 'Task', 'invoke_subagent'):
         if newest.get('native_agents', 'selective') == 'off':
-            deny("local-worker: native agents are off for this session's worker pool. Delegate the work with worker-task.")
+            deny(data, "local-worker: native agents are off for this session's worker pool. Delegate the work with worker-task.")
         return
-    if name == 'Bash':
-        command = tool_input.get('command')
-        if isinstance(command, str) and starts_claude(command):
-            deny('local-worker: this session is the main of a running worker pool, so starting another Claude main from Bash is blocked. Delegate the work with worker-task, or stop the pool first with /local-worker:stop.')
+    if name in ('Bash', 'run_command'):
+        command = arguments.get('command')
+        if command is None:
+            command = arguments.get('CommandLine')
+        if isinstance(command, str) and starts_main(command):
+            deny(data, 'local-worker: this session is the main of a running worker pool, so starting another agent session (claude, codex or agy) from the shell is blocked. Delegate the work with worker-task, or stop the pool first with the stop skill of the local-worker plugin.')
 
 
 def session_end(data, pool):
@@ -299,6 +319,10 @@ def session_end(data, pool):
 
 
 def session_start(data, pool):
+    # A subagent's conversation in agy names another conversation as its root; only the user's own conversation is asked.
+    root_id = data.get('rootConversationId')
+    if root_id and root_id != data.get('conversationId'):
+        return
     pools = live_pools(pool)
     if not pools:
         return
@@ -312,13 +336,16 @@ def session_start(data, pool):
         mode = 'Native delegation mode: selective. Also read ' + str(root / 'prompts/native-agents.md') + ' and follow it.'
     context = (
         'local-worker: this session still owns a running worker pool (pool ' + pool_id + ', '
-        + str(len(info.get('workers', []))) + ' workers). The conversation was cleared, so the delegation guidance is no longer in context.\n'
+        + str(len(info.get('workers', []))) + " workers). The delegation guidance is not in this conversation's context.\n"
         'In your first response, before doing anything else, ask the user once whether this session should keep acting as the main of that worker pool. Accept yes or no in any form (yes, no, y, n, 예, 아니오).\n'
         'If the answer is yes: read ' + str(root / 'prompts/orchestrator.md') + ' and follow it for the rest of the session. '
         + mode + ' Submit tasks with ' + task_command + ' and do not call worker-task run. Do not ask again.\n'
         'If the answer is no: run `' + str(root / 'bin/llm-worker') + ' pool stop --pool ' + pool_id + '` and continue as an ordinary session.'
     )
-    message = 'local-worker: worker pool ' + pool_id[-8:] + ' is still running; Claude will ask whether to keep using it.'
+    if agy_payload(data):
+        emit({'injectSteps': [{'systemMessage': {'systemMessage': context}}]})
+        return
+    message = 'local-worker: worker pool ' + pool_id[-8:] + ' is still running; this session will ask whether to keep using it.'
     emit({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': context}, 'systemMessage': message})
 
 

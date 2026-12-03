@@ -14,6 +14,8 @@ import uuid
 from _backends import atomic, catalog, choose, conf_dir, env_file, load
 BIN = Path(__file__).resolve().parent
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'interrupted'}
+CLIENTS = ('claude', 'codex', 'agy')
+SANDBOX_HELPER = 'codex-linux-sandbox'
 
 def home():
     return Path(os.environ.get('LLM_POOL_HOME', str(Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'local-worker/pools'))).expanduser().resolve()
@@ -209,6 +211,9 @@ def stop(folder):
 class MainNotFound(ValueError):
     pass
 
+class MainInSandbox(MainNotFound):
+    pass
+
 def process_info(pid):
     """Command name and parent pid from /proc; comm may contain spaces and parentheses."""
     try:
@@ -224,8 +229,32 @@ def command_name(pid):
     except OSError:
         return ''
 
+def session_name(pid):
+    """claude, codex or agy when this process is a session of one of them, else ''."""
+    comm, _ = process_info(pid)
+    if comm in CLIENTS:
+        return comm
+    name = command_name(pid)
+    return name if name in CLIENTS else ''
+
+def ancestors():
+    """(comm, pid) of each ancestor of this process, nearest first."""
+    chain = []
+    current = os.getppid()
+    seen = set()
+    while current > 0 and current not in seen:
+        seen.add(current)
+        comm, ppid = process_info(current)
+        if comm is None:
+            break
+        chain.append((comm, current))
+        if ppid <= 0:
+            break
+        current = ppid
+    return chain
+
 def find_main(pid=None):
-    """Identity of the Claude session this command belongs to: explicit pid, CLAUDE_PID, then the nearest claude ancestor."""
+    """Identity of the session (claude, codex or agy) this command belongs to: explicit pid, CLAUDE_PID, then the nearest session ancestor."""
     if pid is not None:
         who = identity(pid)
         if who is None:
@@ -238,12 +267,17 @@ def find_main(pid=None):
             return who
     current = os.getppid()
     seen = set()
-    while current > 1 and current not in seen:
+    # Process 1 is looked at too: inside the Codex sandbox it is the helper, and in a container it can be the session.
+    while current > 0 and current not in seen:
         seen.add(current)
         comm, ppid = process_info(current)
         if comm is None:
             break
-        if comm == 'claude' or command_name(current) == 'claude':
+        name = command_name(current)
+        if name == SANDBOX_HELPER:
+            # Codex runs shell commands in its own PID namespace: the helper is not the session and the real one is invisible.
+            raise MainInSandbox('the Codex sandbox hides the real session process; run the command again outside the Codex sandbox with escalated permissions')
+        if comm in CLIENTS or name in CLIENTS:
             who = identity(current)
             if who is not None:
                 return who
@@ -308,6 +342,7 @@ def launch_workers(folder, data):
 
 def pool_start(args):
     who = find_main(args.main_pid)
+    kind = session_name(who['pid']) or 'claude'
     project = repository_root(args.project)
     matches = pools_for(who, project)
     if matches:
@@ -316,7 +351,7 @@ def pool_start(args):
         return 0
     if not 1 <= args.max_workers <= 32:
         raise ValueError('max-workers must be in [1, 32]')
-    folder, data = create(args.project, 'claude', args.workers, pool_items(args.backends), pool_items(args.models), pool_items(args.profiles), args.label, args.tag, args.max_workers)
+    folder, data = create(args.project, kind, args.workers, pool_items(args.backends), pool_items(args.models), pool_items(args.profiles), args.label, args.tag, args.max_workers)
     data.update(main_process=who, session_id=args.session_id, native_agents=args.native_agents)
     atomic(folder / 'pool.json', data)
     try:

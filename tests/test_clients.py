@@ -8,6 +8,9 @@ import subprocess
 import sys
 from pool_fixture import BIN, PLUGIN, PoolFixture
 from test_hooks import Session
+import unittest
+from unittest.mock import patch
+import _worker_pool
 from _worker_pool import identity
 
 CHECK = PLUGIN / 'libexec/skill-check'
@@ -294,11 +297,42 @@ class Clients(PoolFixture):
         self.assertNotIn(str(PLUGIN / 'prompts/native-agents.md'), context)
         (r,) = self.agy_hook('SessionStart', {}, session, dict(self.env, LLM_TASK_MANAGED='1'))
         self.assertEqual((r['code'], r['out']), (0, ''), r)
+        # A subagent's conversation has another conversation as its root and is not asked.
+        (r,) = self.agy_hook('SessionStart', dict(rootConversationId='11111111-0cba-4100-8142-c61503f6c587'), session)
+        self.assertEqual((r['code'], r['out']), (0, ''), r)
+        (r,) = self.agy_hook('SessionStart', dict(rootConversationId='ec33ebf9-0cba-4100-8142-c61503f6c587'), session)
+        self.assertIn('injectSteps', json.loads(r['out']))
         # A Claude Code session keeps its own answer format.
         claude = self.session('claude')
         self.start(claude)
         (r,) = self.shared_hook('SessionStart', dict(session_id='s', source='clear'), claude)
         self.assertEqual(sorted(json.loads(r['out'])), ['hookSpecificOutput', 'systemMessage'])
+
+
+class ProcessOne(unittest.TestCase):
+    """Inside the real Codex sandbox the helper is process 1, and in a container process 1 can be the session."""
+
+    def walk(self, chain):
+        """find_main over a made-up chain of (pid, comm, first argument), nearest first, ending at process 1."""
+        table = {pid: (comm, chain[i + 1][0] if i + 1 < len(chain) else 0, word) for i, (pid, comm, word) in enumerate(chain)}
+        with patch.dict(os.environ, {}, clear=False), \
+                patch.object(_worker_pool.os, 'getppid', lambda: chain[0][0]), \
+                patch.object(_worker_pool, 'process_info', lambda pid: table[pid][:2] if pid in table else (None, 0)), \
+                patch.object(_worker_pool, 'command_name', lambda pid: table[pid][2] if pid in table else ''), \
+                patch.object(_worker_pool, 'identity', lambda pid: {'pid': pid, 'start': '1', 'boot': 'b'}):
+            os.environ.pop('CLAUDE_PID', None)
+            return _worker_pool.find_main()
+
+    def test_process_one_is_part_of_the_walk(self):
+        with self.assertRaises(_worker_pool.MainNotFound) as caught:
+            self.walk([(2, 'bash', 'bash'), (1, 'codex', 'codex-linux-sandbox')])
+        self.assertIn('sandbox', str(caught.exception))
+        self.assertEqual(self.walk([(7, 'bash', 'bash'), (1, 'codex', 'codex')])['pid'], 1)
+        self.assertEqual(self.walk([(7, 'bash', 'bash'), (1, 'node', 'claude')])['pid'], 1)
+        with self.assertRaises(_worker_pool.MainNotFound) as caught:
+            self.walk([(7, 'bash', 'bash'), (1, 'systemd', '/sbin/init')])
+        self.assertIn('main process not found', str(caught.exception))
+        self.assertNotIn('sandbox', str(caught.exception))
 
 
 class Registration(PoolFixture):
