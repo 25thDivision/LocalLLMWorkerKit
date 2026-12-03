@@ -33,7 +33,8 @@ class PoolFixture(unittest.TestCase):
         (self.mock / 'claude').write_text(MOCK)
         (self.mock / 'claude').chmod(493)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('LLM_', 'DEEPSEEK_', 'CLAUDE_', 'GIT_', 'ANTHROPIC_'))}
-        self.env.update(HOME=str(self.root / 'home'), PATH=str(self.mock) + os.pathsep + os.environ['PATH'], LLM_WORKER_CONF_DIR=str(self.root / 'conf'), XDG_STATE_HOME=str(self.root / 'state'), LLM_POOL_HOME=str(self.root / 'pools'), CALL_MARKER=str(self.root / 'called'), PYTHONDONTWRITEBYTECODE='1')
+        self.env.update(HOME=str(self.root / 'home'), PATH=str(self.mock) + os.pathsep + os.environ['PATH'], LLM_WORKER_CONF_DIR=str(self.root / 'conf'), XDG_STATE_HOME=str(self.root / 'state'), LLM_POOL_HOME=str(self.root / 'pools'), CALL_MARKER=str(self.root / 'called'), PYTHONDONTWRITEBYTECODE='1', LLM_WORKER_RELEASE_URL='')
+        # An empty release address turns the published-version check off, so no test reaches the network.
         # Where worker-task keeps tasks when no pool and no explicit state directory applies.
         self.legacy = self.root / 'state/local-worker/tasks'
         conf = self.root / 'conf'

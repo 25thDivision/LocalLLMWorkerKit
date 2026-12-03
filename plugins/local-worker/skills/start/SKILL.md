@@ -123,7 +123,7 @@ $ARGUMENTS
 ## Procedure
 
 1. If arguments were given, they may consist only of these options: `-w N`, `--workers N`, `--max-workers N`, `-B names`, `--backends names`, `--native-agents selective` or `--native-agents off`, and `--no-probe`. If they contain anything else, such as `;`, `&`, `|`, `$`, a backtick, a quote or a line break, run nothing with them, tell the user which part is not accepted, and stop here. Otherwise run the check again with the Bash tool, as this one command followed by the arguments, and use its output as the check result from here on: `"${CLAUDE_PLUGIN_ROOT}/libexec/skill-check" start --session "${CLAUDE_SESSION_ID}" --project "${CLAUDE_PROJECT_DIR}" --`
-2. Show the check result to the user as it is.
+2. Show the check result to the user as it is. `UPDATE:` lines say that a newer version of this plugin is published and give the command the user can run in a terminal to get it; point them out, do not run that command yourself, and carry on.
 3. If it has an `ERROR:` line, explain it, do not start a pool, and stop here.
 4. If it shows `pool: running`, do not start another pool. Tell the user this session is already the main of that pool and use its `task command` as the task_command and the native agents mode on its `pool:` line as native_agents.
 5. If you loaded this skill yourself, ask the user once whether to start a local worker pool for this session, yes or no (accept y, n, 예, 아니오), and say in one line what you would delegate. On no, stop here. Skip this question when the user invoked this skill by name (for example by typing `/local-worker:start`) or has already asked in this conversation for the local workers.

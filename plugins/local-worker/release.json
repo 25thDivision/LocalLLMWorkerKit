@@ -1,0 +1,10 @@
+{
+  "version": "1.0.1",
+  "minimum": "1.0.0",
+  "source": "https://raw.githubusercontent.com/25thDivision/LocalLLMWorkerKit/main/plugins/local-worker/release.json",
+  "update": {
+    "claude": "claude plugin marketplace update local-llm-worker-kit && claude plugin update local-worker@local-llm-worker-kit",
+    "codex": "codex plugin marketplace upgrade local-llm-worker-kit && codex plugin add local-worker@local-llm-worker-kit",
+    "agy": "agy plugin install https://github.com/25thDivision/LocalLLMWorkerKit"
+  }
+}
