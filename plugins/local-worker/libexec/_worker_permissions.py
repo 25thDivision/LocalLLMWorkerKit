@@ -21,7 +21,7 @@ Design notes
 * The original checkout, worktree ``.git``, protected paths and the kit's own
   control directories stay denied for native edits even when the caller omits
   them.
-* The trusted-lab workspace profile allows general shell execution, including
+* The workspace profile allows general shell execution, including
   SSH commands and scp/sftp/rsync transfers. Existing caller deny/ask rules win.
 * Git mutations remain denied as shell command patterns.
 

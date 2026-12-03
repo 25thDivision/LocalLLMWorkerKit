@@ -44,7 +44,7 @@ def main():
             # Never dump CLI stderr or arbitrary output: it may contain local credentials.
             check('Claude version', bool(valid), match.group(0) if match else 'unreadable (requires >=2.1.257)')
             help_result = subprocess.run([claude, '--help'], env=env, capture_output=True, text=True, timeout=15)
-            for flag in ('--name', '--disallowedTools', '--system-prompt-snapshot'):
+            for flag in ('--name', '--settings', '--tools', '--append-system-prompt'):
                 supported = help_result.returncode == 0 and re.search(re.escape(flag) + r'(?:[\s=,]|$)', help_result.stdout)
                 check('Claude ' + flag, bool(supported), 'available' if supported else 'missing; update Claude Code')
         except (OSError, subprocess.TimeoutExpired):
@@ -60,7 +60,7 @@ def main():
                     values[name.strip()] = parts[0] if len(parts) == 1 else ''
             gateway = conf / 'gateway.env'
             check('shared gateway', gateway.is_file(), 'present (connection values hidden)' if gateway.is_file()
-                  else 'missing; run install.sh --update')
+                  else 'missing; the default server is not configured')
             for name in ('LLM_BASE_URL', 'LLM_AUTH_MODE', 'LLM_API_KEY'):
                 values.pop(name, None)
             if gateway.is_file():
@@ -78,30 +78,21 @@ def main():
             check('config permissions', permissions == 0o600, f'{permissions:04o}; expected 0600')
         except (OSError, ValueError):
             check('backend config', False, 'cannot parse the local env file; contents omitted')
-    else:
-        print('[INFO] Backend is not configured yet; run ./install.sh after these checks.')
     try:
         from _backends import catalog, choose
-        registered=catalog()
-        check('backend registry',True,str(len(registered))+' servers (credentials hidden)')
-        if (conf/'env').is_file():
-            selected,_,model=choose()
-            check('selected backend/model',True,selected+' / '+model['id'])
-        for path in (conf/'backends').glob('*.json'):
-            check('private backend '+path.stem,stat.S_IMODE(path.stat().st_mode)==0o600,'expected 0600')
-    except (OSError,ValueError,KeyError,TypeError):
-        check('backend registry',False,'invalid saved server/model; contents omitted')
-    if (conf / 'kit_dir').is_file():
-        try:
-            kit = Path((conf / 'kit_dir').read_text().strip())
-            check('project templates', (kit / 'templates/project').is_dir(),
-                  'available' if (kit / 'templates/project').is_dir() else 'checkout moved/missing; run ./install.sh --update from its new location')
-        except OSError:
-            check('project templates', False, 'cannot read kit_dir')
-    if not shutil.which('worker-task'):
-        print('[WARN] worker-task is not on PATH. Install with --setup-path, then source the generated shell.sh.')
-    if not shutil.which('tmux'):
-        print('[INFO] tmux is optional; install it only for claude-duo.')
+        registered = catalog()
+        if (conf / 'env').is_file():
+            check('backend registry', True, str(len(registered)) + ' servers (credentials hidden)')
+            selected, _, model = choose()
+            check('selected backend/model', True, selected + ' / ' + model['id'])
+        else:
+            check('backend registry', bool(registered),
+                  str(len(registered)) + ' servers (credentials hidden)' if registered
+                  else 'no server is registered; register one with llm-backend add NAME --url URL --model MODEL')
+        for path in (conf / 'backends').glob('*.json'):
+            check('private backend ' + path.stem, stat.S_IMODE(path.stat().st_mode) == 0o600, 'expected 0600')
+    except (OSError, ValueError, KeyError, TypeError):
+        check('backend registry', False, 'invalid saved server/model; contents omitted')
     print('No API/model calls were made. Login, server access and project permissions need a separate check.')
     return int(bool(failed))
 

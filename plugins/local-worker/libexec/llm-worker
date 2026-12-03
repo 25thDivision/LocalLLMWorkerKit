@@ -57,20 +57,12 @@ set -- "${CLI_ARGS[@]}"
 ENV_FILE="$CONF_DIR/env${PROFILE:+.$PROFILE}"
 PROMPT_FILE="$CONF_DIR/worker${PROFILE:+.$PROFILE}.md"
 
-if [ ! -f "$ENV_FILE" ]; then
+if [ -n "$PROFILE" ] && [ ! -f "$ENV_FILE" ]; then
     echo "llm-worker: 설정 파일이 없습니다: $ENV_FILE" >&2
-    if [ -n "$PROFILE" ]; then echo "  install.sh --profile $PROFILE 로 만드세요." >&2
-    else echo "  install.sh 를 먼저 실행하세요." >&2; fi
     exit 2
 fi
-declare -A COMPUTE_OVERRIDES=()
-for key in COMPUTE_HOST COMPUTE_WORK_DIR COMPUTE_SSH_CONFIG; do
-    [ -z "${!key+x}" ] || COMPUTE_OVERRIDES[$key]="${!key}"
-done
 # shellcheck disable=SC1090
-source "$ENV_FILE"
-for key in "${!COMPUTE_OVERRIDES[@]}"; do printf -v "$key" '%s' "${COMPUTE_OVERRIDES[$key]}"; export "$key"; done
-unset key COMPUTE_OVERRIDES
+[ ! -f "$ENV_FILE" ] || source "$ENV_FILE"
 export LLM_WORKER_PROFILE="$PROFILE"
 # Registered server/model choice is independent of display names and role prompts.
 BACKEND_ENV="$(python3 "$(dirname "$(readlink -f "$0")")/_backends.py" "$PROFILE" "$BACKEND" "$MODEL")" || exit 2
@@ -87,12 +79,12 @@ esac
 : "${LLM_CONTEXT_WINDOW:?LLM_CONTEXT_WINDOW is required}"
 [[ "$LLM_CONTEXT_WINDOW" =~ ^[1-9][0-9]*$ ]] || { echo 'invalid context limit' >&2; exit 2; }
 for value in "$LLM_BASE_URL" "$WORKER_AUTH_TOKEN" "$LLM_MODEL"; do
-    [[ "$value" != *CHANGE_ME* && "$value" != none && "$value" != dummy ]] || { echo 'lab backend is unconfigured' >&2; exit 2; }
+    [[ "$value" != *CHANGE_ME* && "$value" != none && "$value" != dummy ]] || { echo 'backend is unconfigured' >&2; exit 2; }
 done
 ROLE="${LLM_WORKER_ROLE:-${WORKER_ROLE:-implementer}}"
 [ "$ROLE" != impl ] || ROLE=implementer
 [ -n "$ROLE" ] || ROLE=implementer
-case "$ROLE" in planner|researcher|implementer|test-author|runner|analyst|reviewer|compute-runner) ;; *) echo 'invalid worker role' >&2; exit 2;; esac
+case "$ROLE" in planner|researcher|implementer|test-author|runner|analyst|reviewer) ;; *) echo 'invalid worker role' >&2; exit 2;; esac
 # Managed specs are immutable; prevent trailing CLI arguments overriding routing and permissions.
 if [ "${LLM_TASK_MANAGED:-0}" = 1 ]; then
     for arg in "$@"; do
@@ -109,14 +101,18 @@ case "$LLM_BASE_URL" in
     */v1|*/v1/) echo "llm-worker: LLM_BASE_URL 끝의 /v1 을 떼세요 (Claude Code 가 /v1/messages 를 붙입니다): $LLM_BASE_URL" >&2; exit 2 ;;
 esac
 
+KIT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 ROLE_FILE="$CONF_DIR/roles/role-$ROLE.md"
-if [ ! -f "$ROLE_FILE" ]; then
-    KIT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-    ROLE_FILE="$KIT/prompts/role-$ROLE.md.tmpl"
-fi
-[ -f "$ROLE_FILE" ] || { echo 'role prompt missing; run install.sh --update/--render' >&2; exit 2; }
+[ -f "$ROLE_FILE" ] || ROLE_FILE="$KIT/prompts/role-$ROLE.md.tmpl"
+[ -f "$ROLE_FILE" ] || { echo "role prompt missing for role $ROLE" >&2; exit 2; }
 BASE_PROMPT=""
-[ ! -f "$PROMPT_FILE" ] || BASE_PROMPT="$(cat "$PROMPT_FILE")"
+if [ -f "$PROMPT_FILE" ]; then
+    BASE_PROMPT="$(cat "$PROMPT_FILE")"
+else
+    BASE_PROMPT="$(python3 -c 'import sys
+from string import Template
+print(Template(open(sys.argv[1]).read()).substitute(LLM_MODEL=sys.argv[2], CONTEXT_LINE="Use the configured context budget; keep evidence concise.", ROLE_SECTION="").strip())' "$KIT/prompts/worker.md.tmpl" "$LLM_MODEL")"
+fi
 APPEND=(--append-system-prompt "Active worker: $WORKER_NAME. Backend: $LLM_ACTIVE_BACKEND. Model: $LLM_MODEL.
 $BASE_PROMPT
 $(cat "$ROLE_FILE")")

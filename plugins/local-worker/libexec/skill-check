@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Read-only preflight and status for the local-worker skills.
+
+Every subcommand only inspects state. It prints plain text, never starts or
+stops a pool, and always exits 0, turning any failure into an ERROR line.
+"""
+import sys
+
+sys.dont_write_bytecode = True
+
+import json
+import os
+from pathlib import Path
+import shlex
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import _backends
+import _worker_pool
+
+BIN = HERE.parent / 'bin'
+ACTIVE = {'queued', 'running', 'verifying'}
+WARNING_NAMES = [
+    'ANTHROPIC_API_KEY',
+    'ANTHROPIC_AUTH_TOKEN',
+    'ANTHROPIC_BASE_URL',
+    'ANTHROPIC_MODEL',
+    'ANTHROPIC_DEFAULT_OPUS_MODEL',
+    'ANTHROPIC_DEFAULT_SONNET_MODEL',
+    'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+    'ANTHROPIC_DEFAULT_FABLE_MODEL',
+    'ANTHROPIC_SMALL_FAST_MODEL',
+    'CLAUDE_CODE_SUBAGENT_MODEL',
+    'CLAUDE_CODE_USE_BEDROCK',
+    'CLAUDE_CODE_USE_VERTEX',
+    'CLAUDE_CODE_USE_FOUNDRY',
+]
+
+
+def pool_line(data):
+    count = len(data.get('workers', []))
+    mode = data.get('native_agents', 'selective')
+    return 'running ' + data['pool_id'] + ' (' + str(count) + ' workers, native agents ' + mode + ')'
+
+
+def warning_lines():
+    return ['WARNING: environment variable set: ' + name
+            for name in sorted(WARNING_NAMES) if os.environ.get(name)]
+
+
+def current_pool():
+    """(folder, pool.json data) for the newest live pool of the nearest claude ancestor, or (None, reason)."""
+    try:
+        who = _worker_pool.find_main()
+    except _worker_pool.MainNotFound:
+        return None, 'no claude ancestor process was found; run this skill from a Claude Code session'
+    except Exception as error:
+        return None, 'could not inspect running pools: ' + str(error)
+    try:
+        matches = _worker_pool.pools_for(who)
+    except Exception as error:
+        return None, 'could not read pool state: ' + str(error)
+    return (matches[-1] if matches else None), None
+
+
+def purpose_text(value):
+    text = ' '.join(str(value).split())
+    return text[:80]
+
+
+def task_records(data):
+    """Tasks in the pool's task folder, oldest first."""
+    result = []
+    state_dir = Path(data.get('state_dir', ''))
+    for path in state_dir.glob('t-*/state.json'):
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        try:
+            spec = json.loads((path.parent / 'spec.json').read_text())
+        except (OSError, ValueError):
+            spec = {}
+        # state.json keeps created_at only while a task is queued; spec.json is written once, at submit.
+        try:
+            created = (path.parent / 'spec.json').stat().st_mtime
+        except OSError:
+            created = 0.0
+        result.append({
+            'created_at': created,
+            'task_id': str(state.get('task_id') or path.parent.name),
+            'state': str(state.get('state') or 'unknown'),
+            'role': str(spec.get('role') or state.get('role') or 'implementer'),
+            'purpose': purpose_text(spec.get('purpose', '')),
+        })
+    result.sort(key=lambda item: item['created_at'])
+    return result
+
+
+def task_line(record):
+    line = 'task: ' + record['task_id'] + ' ' + record['state'] + ' ' + record['role']
+    if record['purpose']:
+        line += ' ' + record['purpose']
+    return line
+
+
+def worker_lines(folder, data):
+    result = []
+    for slot in data.get('workers', []):
+        path = Path(folder) / 'workers' / (slot['worker_id'] + '.json')
+        state = 'not_started'
+        try:
+            state = str(json.loads(path.read_text()).get('state') or 'not_started')
+        except (OSError, ValueError):
+            state = 'not_started'
+        result.append('worker: ' + str(slot.get('label', '')) + ' ' + str(slot.get('backend', '')) + ' ' + state)
+    return result
+
+
+def parse_start(argv):
+    """Split our own options from the arguments after --; nothing here may raise."""
+    session = ''
+    project = '.'
+    forwarded = []
+    error = None
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == '--':
+            forwarded = argv[index + 1:]
+            break
+        if token == '--session' and index + 1 < len(argv):
+            session = argv[index + 1]
+            index += 2
+            continue
+        if token == '--project' and index + 1 < len(argv):
+            project = argv[index + 1]
+            index += 2
+            continue
+        if error is None:
+            error = 'unexpected argument before --: ' + token
+        index += 1
+    return session, project, forwarded, error
+
+
+def validate_arguments(forwarded, names):
+    """(workers, max_workers, backends, native, probe, error) for the arguments after --."""
+    workers = None
+    max_workers = None
+    backends = None
+    native = 'selective'
+    probe = True
+    problems = []
+    index = 0
+    while index < len(forwarded):
+        token = forwarded[index]
+        if token in ('-w', '--workers'):
+            if index + 1 >= len(forwarded):
+                problems.append(token + ' needs a value')
+                index += 1
+                continue
+            value = forwarded[index + 1]
+            index += 2
+            if value == 'auto':
+                workers = 'auto'
+            elif value.isascii() and value.isdigit() and 1 <= int(value) <= 32:
+                workers = str(int(value))
+            else:
+                problems.append('workers must be auto or 1..32, not ' + value)
+            continue
+        if token == '--max-workers':
+            if index + 1 >= len(forwarded):
+                problems.append('--max-workers needs a value')
+                index += 1
+                continue
+            value = forwarded[index + 1]
+            index += 2
+            if value.isascii() and value.isdigit() and 1 <= int(value) <= 32:
+                max_workers = int(value)
+            else:
+                problems.append('--max-workers must be in 1..32, not ' + value)
+            continue
+        if token in ('-B', '--backends'):
+            if index + 1 >= len(forwarded):
+                problems.append(token + ' needs a value')
+                index += 1
+                continue
+            value = forwarded[index + 1]
+            index += 2
+            picked = [name.strip() for name in value.split(',') if name.strip()]
+            if not picked:
+                problems.append('backends needs at least one server name')
+            else:
+                unknown = [name for name in picked if name not in names]
+                if unknown:
+                    problems.append('not a registered server: ' + ', '.join(unknown))
+                else:
+                    backends = picked
+            continue
+        if token == '--native-agents':
+            if index + 1 >= len(forwarded):
+                problems.append('--native-agents needs selective or off')
+                index += 1
+                continue
+            value = forwarded[index + 1]
+            index += 2
+            if value in ('selective', 'off'):
+                native = value
+            else:
+                problems.append('--native-agents must be selective or off, not ' + value)
+            continue
+        if token == '--no-probe':
+            probe = False
+            index += 1
+            continue
+        problems.append('unexpected argument: ' + token)
+        index += 1
+    if problems:
+        return None, None, None, native, probe, 'invalid arguments: ' + '; '.join(problems)
+    return workers, max_workers, backends, native, probe, None
+
+
+def probe_lines(selected, servers):
+    """One probe line per server and model of the pool to be started; a failed server selection raises."""
+    models = {server['name']: [model['id'] for model in server['models']] for server in servers}
+    unknown = [server for server in selected if server not in models]
+    if unknown:
+        raise ValueError('not a registered server: ' + ', '.join(unknown))
+    return ['probe command: ' + shlex.join([str(BIN / 'llm-probe'), '--backend', server, '--model', model])
+            for server in dict.fromkeys(selected) for model in models[server]]
+
+
+def start_lines(argv):
+    lines = ['LOCAL-WORKER START CHECK']
+    session, project_dir, forwarded, invocation_error = parse_start(argv)
+
+    project = None
+    git_error = None
+    try:
+        project = _worker_pool.repository_root(project_dir)
+    except Exception:
+        git_error = 'ERROR: project directory is not inside a Git project; run this skill from inside a Git checkout'
+    lines.append('project: ' + (str(project) if project is not None else 'none'))
+
+    servers = None
+    registry_error = None
+    try:
+        servers = _backends.catalog()
+    except Exception:
+        registry_error = 'ERROR: cannot read the server registry; run llm-backend list and fix or re-register the servers'
+    names = {server['name'] for server in servers} if servers is not None else set()
+    if not servers:
+        lines.append('servers: none')
+    else:
+        described = [server['name'] + ' (' + ', '.join(model['id'] for model in server['models']) + ')'
+                     for server in servers]
+        lines.append('servers: ' + '; '.join(described))
+
+    pool, main_error = current_pool()
+    if pool is not None:
+        folder, data = pool
+        lines.append('pool: ' + pool_line(data))
+        lines.append('task command: ' + str(data.get('task_command', '')))
+    else:
+        lines.append('pool: none')
+
+    lines.extend(warning_lines())
+
+    errors = []
+    if registry_error:
+        errors.append(registry_error)
+    elif servers is not None and not servers:
+        errors.append('ERROR: no server is registered; register one with llm-backend add NAME --url URL --model MODEL')
+    if git_error:
+        errors.append(git_error)
+    if main_error:
+        errors.append('ERROR: ' + main_error)
+
+    workers = None
+    max_workers = None
+    backends = None
+    native = 'selective'
+    probe = True
+    if pool is None:
+        if invocation_error:
+            errors.append('ERROR: ' + invocation_error)
+        elif not registry_error and servers:
+            workers, max_workers, backends, native, probe, argument_error = validate_arguments(forwarded, names)
+            if argument_error:
+                errors.append('ERROR: ' + argument_error)
+    lines.extend(errors)
+
+    if pool is None and not errors:
+        try:
+            # One function decides which servers this pool uses and which are left out, as in create.
+            count = int(workers) if workers not in (None, 'auto') else min(max_workers or 8, _worker_pool.project_limit())
+            entries = backends if backends is not None else _worker_pool.pool_servers()
+            selected, _, unused = _worker_pool.pool_selection(entries, count, backends is not None)
+            if unused:
+                lines.append('unused servers: ' + ', '.join(unused))
+            if probe:
+                lines.extend(probe_lines(selected, servers))
+        except Exception as error:
+            lines.append('ERROR: ' + str(error))
+        else:
+            command = [str(BIN / 'llm-worker'), 'pool', 'start', '-C', str(project), '--session-id', session]
+            if workers is not None:
+                command += ['--workers', workers]
+            if max_workers is not None:
+                command += ['--max-workers', str(max_workers)]
+            if backends is not None:
+                command += ['--backends', ','.join(backends)]
+            command += ['--native-agents', native]
+            lines.append('start command: ' + shlex.join(command))
+    return lines
+
+
+def status_lines(argv):
+    lines = ['LOCAL-WORKER STATUS']
+    pool, error = current_pool()
+    if pool is None:
+        lines.append('pool: none')
+        if error:
+            lines.append('ERROR: ' + error)
+        return lines
+    folder, data = pool
+    lines.append('pool: ' + pool_line(data))
+    lines.append('task command: ' + str(data.get('task_command', '')))
+    lines.extend(worker_lines(folder, data))
+    lines.extend(task_line(record) for record in task_records(data))
+    return lines
+
+
+def stop_lines(argv):
+    lines = ['LOCAL-WORKER STOP CHECK']
+    pool, error = current_pool()
+    if pool is None:
+        lines.append('pool: none')
+        if error:
+            lines.append('ERROR: ' + error)
+        return lines
+    folder, data = pool
+    lines.append('pool: ' + pool_line(data))
+    active = [record for record in task_records(data) if record['state'] in ACTIVE]
+    lines.append('active tasks: ' + str(len(active)))
+    lines.extend(task_line(record) for record in active)
+    lines.append('stop command: ' + shlex.join([str(BIN / 'llm-worker'), 'pool', 'stop', '--pool', str(data['pool_id'])]))
+    return lines
+
+
+def run(argv):
+    if not argv:
+        return ['ERROR: missing command; use start, status or stop']
+    command, rest = argv[0], argv[1:]
+    if command == 'start':
+        return start_lines(rest)
+    if command == 'status':
+        return status_lines(rest)
+    if command == 'stop':
+        return stop_lines(rest)
+    return ['ERROR: unknown command: ' + command]
+
+
+def main():
+    try:
+        lines = run(sys.argv[1:])
+    except Exception as error:
+        lines = ['ERROR: ' + str(error)]
+    try:
+        sys.stdout.write('\n'.join(lines) + '\n')
+        sys.stdout.flush()
+    except Exception:
+        pass
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

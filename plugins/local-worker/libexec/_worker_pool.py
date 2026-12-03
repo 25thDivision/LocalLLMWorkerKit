@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
-from _backends import atomic, choose, conf_dir, env_file, load
+from _backends import atomic, catalog, choose, conf_dir, env_file, load
 BIN = Path(__file__).resolve().parent
 TERMINAL = {'succeeded', 'failed', 'cancelled', 'interrupted'}
 
@@ -20,7 +20,7 @@ def home():
 
 def project_limit():
     """Managed tasks one project may run at once, shared by all of its pools (LLM_PROJECT_PARALLEL in the env file)."""
-    value = env_file(conf_dir() / 'env').get('LLM_PROJECT_PARALLEL', '8')
+    value = env_file(conf_dir() / 'env').get('LLM_PROJECT_PARALLEL', '3')
     if not value.isdigit() or not 1 <= int(value) <= 32:
         raise ValueError('LLM_PROJECT_PARALLEL must be in [1, 32]')
     return int(value)
@@ -48,7 +48,7 @@ def repository_root(project):
     try:
         return Path(subprocess.check_output(['git','-C',str(project),'rev-parse','--show-toplevel'],env=environment,stderr=subprocess.PIPE,text=True).strip()).resolve()
     except subprocess.CalledProcessError:
-        raise ValueError('managed pools require a Git project; use --manual for untracked conversation')
+        raise ValueError('managed pools require a Git project')
 
 
 def default_backends():
@@ -68,15 +68,40 @@ def weighted(entries):
         names.append(name)
     return names, weights
 
+def pool_servers():
+    """'name' or 'name:weight' entries a pool uses when no server and no profile is named: the pool-backends file, else the settings layout's server, else every registered server."""
+    entries = default_backends()
+    if entries:
+        return entries
+    if (conf_dir() / 'gateway.env').is_file():
+        return [choose()[0]]
+    names = [server['name'] for server in catalog()]
+    if not names:
+        raise ValueError('no server is registered; register one with llm-backend add NAME --url URL --model MODEL')
+    return names
+
+def pool_selection(entries, count, named=False):
+    """(servers, weights, unused): the servers a pool with count workers uses, from 'name' or
+    'name:weight' entries. Servers named for this pool are all kept and raise when they outnumber
+    its workers; servers it was not named keeps only its count heaviest of them, each weighted by
+    its entry weight or its max_parallel, in listed order; the lighter ones are unused."""
+    servers, weights = weighted(entries)
+    unused = []
+    if len(servers) > count:
+        if named:
+            raise ValueError('increase workers/max-workers to cover all selected backends')
+        heaviest = sorted(servers, key=lambda b: -weights.get(b, load(b).get('max_parallel', 2)))[:count]
+        unused = [b for b in servers if b not in heaviest]
+        servers = [b for b in servers if b in heaviest]
+    return servers, weights, unused
+
 def create(project, kind, count, backends, models, profiles, labels, tag, maximum=8):
     project = repository_root(project)
     if not project.is_dir():
         raise ValueError('project directory missing')
-    if not backends and not profiles:
-        backends = default_backends()
-    backends, weights = weighted(backends or [choose(profiles[0] if profiles else '')[0]])
-    for backend in backends:
-        load(backend)
+    named = bool(backends or profiles)
+    if not backends:
+        backends = [choose(profiles[0])[0]] if profiles else pool_servers()
     if count == 'auto':
         count = min(maximum, project_limit())
     else:
@@ -88,8 +113,9 @@ def create(project, kind, count, backends, models, profiles, labels, tag, maximu
     for value in [tag, *labels]:
         if len(value) > 256 or any((ord(c) < 32 for c in value)):
             raise ValueError('labels must be single-line text up to 256 characters')
-    if len(backends) > count:
-        raise ValueError('increase workers/max-workers to cover all selected backends')
+    backends, weights, _ = pool_selection(backends, count, named)
+    for backend in backends:
+        load(backend)
     for values in (models, profiles):
         if values and len(values) not in (1, count):
             raise ValueError('provide one backend/model/profile or one per worker')
@@ -357,6 +383,7 @@ def pool_move(args):
         if not matches:
             raise ValueError('no running pool for this main process')
         folder = matches[-1][0]
+    manifest(folder)
     lock = (folder / 'move.lock').open('a')
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)

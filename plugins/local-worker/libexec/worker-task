@@ -24,12 +24,11 @@ import uuid
 
 from _backends import choose as choose_backend, valid_name as backend_name
 from _worker_permissions import normalize_permissions, build_settings
-from _worker_compute import normalize as normalize_compute, checksum as compute_checksum
 
 
 ACTIVE = {"running", "verifying"}
 DEFAULT_PROTECTED = ["tests/", "config/", ".claude/", ".git", ".task-inputs/"]
-ROLES = {"planner", "researcher", "implementer", "test-author", "runner", "analyst", "reviewer", "compute-runner"}
+ROLES = {"planner", "researcher", "implementer", "test-author", "runner", "analyst", "reviewer"}
 
 
 def now():
@@ -240,14 +239,6 @@ class Tasks:
                 state.update(state="failed", reason="artifact_error", verification_valid=False)
 
     def recover(self, folder, state):
-        if state["state"] in ACTIVE and state.get("phase") == "compute" and state.get("compute_result_path"):
-            try:
-                progress = read_json(Path(state["compute_result_path"]))
-                if progress.get("spec_digest") == state.get("compute_job_spec_digest"):
-                    state["compute_progress"] = progress
-                    state["compute_waiting_reason"] = "awaiting_resource_admission" if progress.get("state") == "waiting" else None
-            except (OSError, ValueError):
-                state["compute_waiting_reason"] = "executor_starting"
         if state["state"] in ACTIVE and not alive(state.get("runner")):
             ended = now()
             state.update(state="interrupted", reason="runner_lost", finished_at=ended,
@@ -262,9 +253,6 @@ class Tasks:
                          digest(snapshot(Path(state["worktree"]))) == state["verified_digest"] and
                          (not state.get("worker_settings_path") or
                           digest(read_json(Path(state["worker_settings_path"]))) == state["worker_settings_digest"]))
-                if state.get("compute_result_path"):
-                    valid = valid and digest(read_json(Path(state["compute_result_path"]))) == state["compute_result_digest"]
-                    valid = valid and digest(read_json(Path(state["compute_result_path"]).with_name("compute.spec.json"))) == state["compute_job_spec_digest"]
             except (OSError, ValueError):
                 valid = False
             if not valid:
@@ -300,7 +288,7 @@ class Tasks:
         worker_id = raw.get("worker_id")
         if worker_id is not None and (not isinstance(worker_id,str) or not re.fullmatch(r"w-[a-f0-9]{12}",worker_id)):
             raise ValueError("invalid worker ID")
-        profile = raw.get("profile", "qwen" if raw.get("role") == "compute-runner" else "")
+        profile = raw.get("profile", "")
         if not isinstance(profile, str) or (profile and not re.fullmatch(r"[A-Za-z0-9_-]+", profile)):
             raise ValueError("invalid profile")
         role = raw.get("role", "implementer")
@@ -312,15 +300,8 @@ class Tasks:
         max_turns = raw.get("max_turns", 120)
         if type(max_turns) is not int or not 1 <= max_turns <= 1000:
             raise ValueError("max_turns must be an integer in [1, 1000]")
-        compute_job = raw.get("compute_job")
-        if role == "compute-runner":
-            compute_job = normalize_compute(compute_job)
-            if compute_job["transport"] == "local" and compute_job["cwd"] != "@worktree":
-                cwd = Path(compute_job["cwd"]).resolve()
-                if cwd == repo or repo in cwd.parents:
-                    raise ValueError("local compute jobs must use @worktree or an explicit directory outside the original checkout")
-        elif compute_job is not None:
-            raise ValueError("compute_job requires role=compute-runner")
+        if raw.get("compute_job") is not None:
+            raise ValueError("compute_job is not supported")
         allowed = rules(raw.get("allowed_paths", []), "allowed_paths")
         if not allowed:
             raise ValueError("allowed_paths must not be empty")
@@ -335,13 +316,10 @@ class Tasks:
         depends = raw.get("depends_on_uncommitted", False)
         if not isinstance(depends, bool):
             raise ValueError("depends_on_uncommitted must be boolean")
-        backend = raw.get("compute_backend", "local")
-        if backend != "local":
-            raise ValueError("managed tasks currently support only compute_backend=local (current computer/WSL)")
         spec = dict(purpose=purpose, instructions=instructions, repository=str(repo), base_commit=base,
                     profile=profile, backend=inference_backend, model=model, worker_id=worker_id, role=role, effort=effort, references=refs, allowed_paths=allowed, protected_paths=protected,
                     verify=verify, timeout=limits[0], verify_timeout=limits[1], depends_on_uncommitted=depends,
-                    compute_backend=backend, max_turns=max_turns, compute_job=compute_job, worker_permissions=normalize_permissions(raw, spec_path.parent))
+                    max_turns=max_turns, worker_permissions=normalize_permissions(raw, spec_path.parent))
         inputs = raw.get("inputs", [])
         if not isinstance(inputs, list):
             raise ValueError("inputs must be a list of {task_id, paths}")
@@ -471,7 +449,6 @@ class Tasks:
             state = dict(task_id=task, attempt_id=attempt, current_attempt=attempt,
                          attempts=old["attempts"] + [attempt], state="running", reason=None,
                          base_commit=spec["base_commit"], profile=spec["profile"], backend=spec.get("backend"), model=spec.get("model"), worker_id=spec.get("worker_id"), worktree=str(wt),
-                         compute_backend=spec.get("compute_backend", "local"),
                          role=spec.get("role", "implementer"), effort=None, requested_effort=spec.get("effort"), effort_forwarded=False, max_turns=spec.get("max_turns", 120), inputs=spec.get("inputs", []),
                          worker_name=f"llm-worker-{spec.get('worker_id') or task[-12:]}-{attempt}",
                          original_dirty_at_submit=old["original_dirty_at_submit"],
@@ -599,14 +576,6 @@ class Tasks:
             if status == "succeeded" and cancelled():
                 status, reason = ("interrupted", "runner_signal") if interrupted else ("cancelled", "cancelled_by_user")
                 state["verification_valid"] = False
-            if spec.get("compute_job") and status in {"cancelled", "interrupted"}:
-                state["compute_cleanup_confirmed"] = False
-                try:
-                    progress = read_json(output / "compute.result.json")
-                    state["compute_result"] = progress
-                    state["compute_cleanup_confirmed"] = bool(progress.get("remote_cleanup_confirmed"))
-                except (OSError, ValueError):
-                    pass
             # Publish the terminal state only after collecting artifacts in finally.
             # Until then another runner must still see this attempt as active.
             state.update(state=status, reason=reason, finished_at=now(), duration_seconds=now() - state["started_at"])
@@ -627,37 +596,6 @@ class Tasks:
             missing = [p for p in spec["references"] if not any(matches(f, [p]) for f in baseline)]
             if missing:
                 raise ValueError("reference absent from base commit (possibly uncommitted): " + ", ".join(missing))
-            compute_summary = None
-            if spec.get("compute_job"):
-                job = dict(spec["compute_job"])
-                if job["cwd"] == "@worktree":
-                    if job["transport"] != "local":
-                        raise ValueError("@worktree only applies to local compute jobs")
-                    job["cwd"] = str(wt)
-                job_path, result_path = output / "compute.spec.json", output / "compute.result.json"
-                atomic_json(job_path, job)
-                update(phase="compute", compute_result_path=str(result_path), compute_job_spec_digest=digest(job))
-                helper = str(Path(__file__).resolve().with_name("worker-compute-job"))
-                budget = job["wait_timeout"] + job["timeout"] + len(job["verify"]) * job["verify_timeout"] + 60
-                rc, timed_out = execute([helper, str(job_path), "--result", str(result_path)], budget,
-                                        output / "compute.stdout.log", output / "compute.stderr.log")
-                if cancelled():
-                    return finish("interrupted" if interrupted else "cancelled", "runner_signal" if interrupted else "cancelled_by_user")
-                compute_summary = read_json(result_path) if result_path.is_file() else {"state":"interrupted", "reason":"missing_compute_result"}
-                if digest(read_json(job_path)) != digest(job) or compute_summary.get("spec_digest") != compute_checksum(job):
-                    raise ValueError("compute specification/result identity changed")
-                update(compute_job_exit_code=rc, compute_job_timed_out=timed_out, compute_result=compute_summary,
-                       compute_result_digest=digest(compute_summary), phase="worker")
-                compute_reads = [str(result_path)]
-                if job["transport"] == "local" and compute_summary.get("run_id"):
-                    # Only this run's completed local logs; SSH paths belong to the remote host.
-                    log_root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "local-worker/compute" / compute_summary["run_id"]
-                    for key, name in (("stdout_path", "stdout.log"), ("stderr_path", "stderr.log"),
-                                      ("verification_log", "verification.log"), ("remote_result_path", "result.json")):
-                        path = log_root / name
-                        if compute_summary.get(key) == str(path) and path.is_file() and path.resolve() == path:
-                            compute_reads.append(str(path))
-                policy = dict(policy, read_paths=policy["read_paths"] + compute_reads)
             settings_value = build_settings(policy, wt, spec["repository"], spec["protected_paths"])
             if settings_value is not None:
                 atomic_json(settings_path, settings_value)
@@ -666,11 +604,10 @@ class Tasks:
                    worker_settings_digest=digest(settings_value) if settings_value is not None else None,
                    permission_denial_count=0, permission_denied_tools=[])
             prompt = (f"Managed task {task}, attempt {attempt}. Role: {spec.get('role', 'implementer')}. Purpose: {spec['purpose']}\n"
-                      "Code workspace: local (this computer, often WSL). Verify the assigned worktree locally. "
+                      "Code workspace: local (this machine, often WSL). Verify the assigned worktree locally. "
                       "Workspace permissions allow SSH, scp, sftp, rsync and remote commands for the task's named hosts and paths; "
                       "other permission profiles follow their explicit grants. "
                       "Use existing SSH authentication and host-key verification. Never infer a compute host from the LLM URL. "
-                      "Use the trusted compute executor for queued/GPU jobs; do not relaunch a supplied compute result.\n"
                       f"Your assigned worktree is {wt}, detached at {spec['base_commit']}. "
                       "Stay in this worktree. Do not checkout, add, commit, merge or remove worktrees. "
                       "Leave edits for external verification. Your report is not the success decision.\n"
@@ -682,8 +619,7 @@ class Tasks:
                       f"Allowed paths: {json.dumps(spec['allowed_paths'])}\n"
                       f"Protected paths: {json.dumps(spec['protected_paths'])}\n"
                       f"Immutable inputs under .task-inputs/<task_id>/: {json.dumps(spec.get('inputs', []))}\n"
-                      f"Verification: {json.dumps(spec['verify'])}\n"
-                      f"Trusted compute result (already executed; do not relaunch): {json.dumps(compute_summary)}\n\n{spec['instructions']}")
+                      f"Verification: {json.dumps(spec['verify'])}\n\n{spec['instructions']}")
             selected_backend, selected_server, selected_model = choose_backend(spec["profile"], spec.get("backend"), spec.get("model"))
             update(backend=selected_backend, model=selected_model["id"], backend_url=selected_server["url"], context_window=selected_model["context"])
             worker = str(Path(__file__).resolve().with_name("llm-worker"))
@@ -714,11 +650,6 @@ class Tasks:
                 return finish("failed", "permission_settings_changed")
             if response["is_error"] or str(response.get("subtype", "")).startswith("error"):
                 return finish("failed", "model_error")
-            if compute_summary is not None:
-                if digest(read_json(result_path)) != state["compute_result_digest"] or digest(read_json(job_path)) != state["compute_job_spec_digest"]:
-                    return finish("failed", "compute_evidence_changed")
-                if state["compute_job_exit_code"] or state["compute_job_timed_out"] or compute_summary.get("state") != "succeeded":
-                    return finish("failed", compute_summary.get("reason") or "compute_job_failed")
             update(state="verifying")
             before = snapshot(wt)
             changed = changes(baseline, before)
@@ -741,8 +672,6 @@ class Tasks:
                 if rc:
                     return finish("failed", "verification_exit_nonzero")
             after = snapshot(wt)
-            if compute_summary is not None and (digest(read_json(result_path)) != state["compute_result_digest"] or digest(read_json(job_path)) != state["compute_job_spec_digest"]):
-                return finish("failed", "compute_evidence_changed")
             if not settings_valid():
                 return finish("failed", "permission_settings_changed")
             if before != after:

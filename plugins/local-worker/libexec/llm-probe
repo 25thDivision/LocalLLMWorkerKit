@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit lab API integration check. Sends model requests unless --models is used."""
+"""Explicit API integration check. Sends model requests unless --models is used."""
 import argparse
 import json
 import os
@@ -20,7 +20,7 @@ def config(profile, backend=None, model=None):
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
-        raise ValueError('redirect refused; configure the exact lab endpoint')
+        raise ValueError('redirect refused; configure the exact endpoint')
 
 
 def main():

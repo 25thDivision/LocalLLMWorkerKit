@@ -12,7 +12,7 @@ from _kit_env import configure
 configure()
 NAME = re.compile('[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 GENERAL = ['researcher', 'planner', 'implementer', 'test-author', 'runner', 'analyst', 'reviewer']
-ROLES = GENERAL + ['compute-runner']
+ROLES = GENERAL
 
 def conf_dir():
     return Path(os.environ['LLM_WORKER_CONF_DIR']).expanduser().resolve()
@@ -67,25 +67,36 @@ def load(name='default', profile=''):
     settings = env_file(conf / ('env' + ('.' + profile if profile else '')))
     gateway = conf / 'gateway.env'
     if not gateway.is_file():
-        raise ValueError('shared gateway missing; run install.sh --update')
+        raise ValueError('shared gateway missing; the default server is not configured')
     connection = env_file(gateway)
-    model = settings.get('LLM_MODEL', 'deepseek-v4.1-flash')
+    model = settings.get('LLM_MODEL')
+    if not model:
+        raise ValueError('the default server has no model')
     context = int(settings.get('LLM_CONTEXT_WINDOW', '262144'))
     models = [{'id': model, 'context': context, 'roles': GENERAL}]
-    qwen = env_file(conf / 'env.qwen')
-    qid = qwen.get('LLM_MODEL', 'qwen3.8-flash-next')
-    if qid != model:
-        models.append({'id': qid, 'context': int(qwen.get('LLM_CONTEXT_WINDOW', context)), 'roles': ['compute-runner']})
-    else:
-        models[0]['roles'] = ROLES
     return validate({'url': connection.get('LLM_BASE_URL', ''), 'auth': connection.get('LLM_AUTH_MODE', 'api_key'), 'key': connection.get('LLM_API_KEY', ''), 'models': models, 'max_parallel': 2})
+
+def registered():
+    """Names of the servers registered with llm-backend add, in name order."""
+    return [path.stem for path in sorted((conf_dir() / 'backends').glob('*.json'))]
+
+def fallback():
+    """Server used when nothing else selects one: the default server, or the only registered one."""
+    if (conf_dir() / 'gateway.env').is_file():
+        return 'default'
+    names = registered()
+    if len(names) == 1:
+        return names[0]
+    if names:
+        raise ValueError('several servers are registered; choose one with llm-backend default NAME or name it with -B')
+    raise ValueError('no server is registered; register one with llm-backend add NAME --url URL --model MODEL')
 
 def choose(profile='', backend=None, model=None, role=None):
     conf = conf_dir()
     settings = env_file(conf / ('env' + ('.' + profile if profile else '')))
     bindings = json.loads((conf / 'profile-backends.json').read_text()) if (conf / 'profile-backends.json').is_file() else {}
     active = (conf / 'default-backend').read_text().strip() if (conf / 'default-backend').is_file() else None
-    selected = backend or settings.get('LLM_BACKEND') or (bindings.get(profile) if profile else None) or active or bindings.get('') or 'default'
+    selected = backend or settings.get('LLM_BACKEND') or (bindings.get(profile) if profile else None) or active or bindings.get('') or fallback()
     data = load(selected, profile)
     if model:
         candidates = [m for m in data['models'] if m['id'] == model]
@@ -142,8 +153,9 @@ if __name__ == '__main__':
     try:
         print(shell(*sys.argv[1:]))
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        if str(exc).startswith('shared gateway missing'):
-            print(str(exc), file=sys.stderr)
+        text = str(exc)
+        if text.startswith(('shared gateway missing', 'several servers are registered', 'no server is registered')):
+            print(text, file=sys.stderr)
             sys.exit(2)
         print('backend configuration invalid or missing; run llm-backend list', file=sys.stderr)
         sys.exit(2)
