@@ -7,9 +7,9 @@
 - 성공 여부는 워커의 보고가 아니라 검증 명령의 종료 코드와 바뀐 파일의 검사로 정합니다.
 # 필요한 것
 ---
-- Linux 또는 WSL2
+- Linux 또는 WSL2. macOS와 WSL이 없는 윈도우에서는 동작하지 않습니다.
 - Python 3.9 이상, Git
-- Claude Code 2.1.257 이상
+- Claude Code 2.1.257 이상과 로그인된 본인의 Claude 계정. 메인 세션은 이 계정으로 돌고, 등록한 서버가 맡는 것은 워커입니다.
 - Anthropic 형식(`/v1/messages`)으로 응답하는 LLM 서버와 그 서버의 모델 이름
 # 설치
 ---
@@ -24,6 +24,15 @@ Claude Code 세션에서 마켓플레이스를 더하고 플러그인을 설치�
 git clone https://github.com/25thDivision/LocalLLMWorkerKit.git
 claude --plugin-dir LocalLLMWorkerKit/plugins/local-worker
 ```
+# 처음 쓸 때
+---
+1. 위의 설치 세 줄을 칩니다.
+2. 아래 "서버 등록"대로 서버를 하나 이상 등록합니다.
+3. Claude에게 `llm-backend list` 를 실행해 달라고 해서 등록된 서버와 모델이 보이는지 확인합니다.
+4. 일할 프로젝트 폴더에서 Claude Code를 엽니다. 폴더는 커밋이 하나 이상 있는 Git 저장소여야 합니다. 워커의 작업 폴더가 커밋에서 만들어지기 때문입니다.
+5. `/local-worker:start` 를 칩니다. 점검 결과와 서버 확인이 지나가면 워커 풀이 뜹니다.
+6. 평소처럼 일을 시킵니다. 메인이 일을 태스크로 나눠 워커에게 맡기고 결과를 검증 명령으로 판정합니다.
+7. 끝나면 `/local-worker:stop` 을 치거나 세션을 닫습니다.
 # 서버 등록
 ---
 서버를 하나 이상 등록해야 합니다. 등록은 설정 파일을 쓰기만 하고 서버에 접속하지 않습니다.
