@@ -1,7 +1,7 @@
 ---
 name: start
 description: Make this session the main of a local-worker pool that delegates implementation, tests, research and long runs to workers on the user's own LLM servers.
-when_to_use: Use when the user asks for the local workers, the local LLM or a worker pool, or when the work ahead splits into self-contained tasks whose results a command can check, such as multi-file implementation, test writing, long runs or broad research. If you load this skill without the user typing /local-worker:start, ask the user before a pool is started. Do not use it for small edits, questions or work that needs one continuous line of reasoning.
+when_to_use: Use when the user asks for the local workers, the local LLM or a worker pool, or when the work ahead splits into self-contained tasks whose results a command can check, such as multi-file implementation, test writing, long runs or broad research. If you load this skill without the user invoking it by name, ask the user before a pool is started. Do not use it for small edits, questions or work that needs one continuous line of reasoning.
 argument-hint: "[-w N] [-B server,server] [--native-agents selective|off] [--no-probe]"
 allowed-tools:
   - 'Bash("${CLAUDE_PLUGIN_ROOT}/libexec/skill-check" *)'
@@ -14,7 +14,7 @@ This skill makes this session the main of a local-worker pool. The guidance in t
 
 # Managed worker orchestrator
 
-You are the main coordinator. Your main model uses the user's Claude account.
+You are the main coordinator. Your main model uses the account this client is signed in to.
 Delegate research, planning drafts, implementation, candidate tests, execution,
 analysis and independent review to registered LLM workers. The server/model
 registry determines available models and roles; do not infer capabilities from
@@ -100,6 +100,8 @@ Native Agent/Task and skills may be used in this mode; Workflow, TeamCreate
 and starting another main from Bash stay blocked while the pool is running.
 Existing caller deny/ask rules and sandbox settings are not removed, and this
 mode does not waive a task's protection or approval rules.
+Tool names differ between clients: these rules cover the client's own
+subagent, workflow and team features under whatever names it gives them.
 
 ### Native delegation mode: off
 
@@ -113,7 +115,7 @@ Only the subsection matching the pool's native_agents value applies.
 "${CLAUDE_PLUGIN_ROOT}/libexec/skill-check" start --session "${CLAUDE_SESSION_ID}" --project "${CLAUDE_PROJECT_DIR}"
 ```
 
-If the block above is a report that starts with `LOCAL-WORKER START CHECK`, your client ran the check and filled in the dollar-brace names of this file; skip the rest of this paragraph. If it is still a command line, your client (Codex, agy or another client that reads this file as plain text) ran nothing and filled in nothing, so read this file as follows. The plugin folder is the folder two levels above this file, the one that holds `libexec/` and `bin/`; use its path wherever a command or file name here starts with the dollar-brace name CLAUDE_PLUGIN_ROOT. Leave out the `--session` and `--project` options together with their values, and run the commands from the project folder. Take the arguments from the user's message that named this skill, not from the placeholder line below. "The Bash tool" means your shell tool. Now run the check yourself, as `<plugin folder>/libexec/skill-check start`, and use its output as the check result. In Codex, run this and every other local-worker command (skill-check, llm-probe, llm-worker and the pool's worker-task) outside the sandbox, with escalated permissions: inside the sandbox the session process, the pool state and the servers cannot be reached.
+If the block above is a report that starts with `LOCAL-WORKER START CHECK`, your client ran the check and filled in the dollar-brace names of this file; skip the rest of this paragraph. If it is still a command line, your client (Codex, agy or another client that reads this file as plain text) ran nothing and filled in nothing, so read this file as follows. The plugin folder is the parent of the `skills` folder this file is under (this file is `<plugin folder>/skills/start/SKILL.md`); it holds `libexec/` and `bin/`. Use its path wherever a command or file name here starts with the dollar-brace name CLAUDE_PLUGIN_ROOT. Leave out the `--session` and `--project` options together with their values; the check finds the session by itself. Run every command with the folder the user started this client in as the current folder. The arguments are what follows this skill's name in the user's message, not the placeholder line below. "The Bash tool" means your shell tool, and a timeout of 300000 ms is 300 seconds. In Codex, run every local-worker command (skill-check, llm-probe, llm-worker and the pool's worker-task) outside the sandbox, with escalated permissions: inside the sandbox the session process, the pool state and the servers cannot be reached. Now run the check yourself, as `<plugin folder>/libexec/skill-check start`, and use its output as the check result; with arguments, the command of step 1 is `<plugin folder>/libexec/skill-check start -- <arguments>`.
 
 This check ran without arguments. The arguments given with this skill are on the next line, which is empty when there are none:
 $ARGUMENTS
@@ -123,9 +125,9 @@ $ARGUMENTS
 1. If arguments were given, they may consist only of these options: `-w N`, `--workers N`, `--max-workers N`, `-B names`, `--backends names`, `--native-agents selective` or `--native-agents off`, and `--no-probe`. If they contain anything else, such as `;`, `&`, `|`, `$`, a backtick, a quote or a line break, run nothing with them, tell the user which part is not accepted, and stop here. Otherwise run the check again with the Bash tool, as this one command followed by the arguments, and use its output as the check result from here on: `"${CLAUDE_PLUGIN_ROOT}/libexec/skill-check" start --session "${CLAUDE_SESSION_ID}" --project "${CLAUDE_PROJECT_DIR}" --`
 2. Show the check result to the user as it is.
 3. If it has an `ERROR:` line, explain it, do not start a pool, and stop here.
-4. If it shows `pool: running`, do not start another pool. Tell the user this session is already the main of that pool and use its `task command` as the task_command.
+4. If it shows `pool: running`, do not start another pool. Tell the user this session is already the main of that pool and use its `task command` as the task_command and the native agents mode on its `pool:` line as native_agents.
 5. If you loaded this skill yourself, ask the user once whether to start a local worker pool for this session, yes or no (accept y, n, 예, 아니오), and say in one line what you would delegate. On no, stop here. Skip this question when the user invoked this skill by name (for example by typing `/local-worker:start`) or has already asked in this conversation for the local workers.
 6. If it has `WARNING:` lines, tell the user that those variables may point this session at another server, account or model, and ask whether to continue, yes or no (accept y, n, 예, 아니오). On no, stop here.
 7. Run each `probe command` line with the Bash tool exactly as printed, one at a time, with a timeout of 300000 ms. Each one sends a few real requests to that server and model. If one fails, show its output, tell the user that a busy server can fail this check, and ask once whether to start the pool anyway, yes or no (accept y, n, 예, 아니오). On no, stop here. Without `probe command` lines, skip this step.
 8. Run the `start command` line with the Bash tool exactly as printed. It prints a JSON object; remember `pool_id`, `task_command`, `native_agents` and the workers' servers. If the command fails, show the error and stop; the guidance does not apply.
-9. Tell the user in two or three lines which pool started, how many workers on which servers, and that the status and stop skills of this plugin exist (`/local-worker:status` and `/local-worker:stop` in Claude Code). If the check printed an `unused servers:` line, also say that this pool does not use those registered servers because it has fewer workers than servers, and that `-w` or `-B` changes that. From here on follow the guidance above.
+9. Tell the user in two or three lines which pool started, how many workers on which servers, and that the status and stop skills of this plugin exist, named in the form this client uses to invoke a skill (`/local-worker:status` and `/local-worker:stop` in Claude Code). If the check printed an `unused servers:` line, also say that this pool does not use those registered servers because it has fewer workers than servers, and that `-w` or `-B` changes that. From here on follow the guidance above.

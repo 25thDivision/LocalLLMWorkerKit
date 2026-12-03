@@ -35,3 +35,5 @@ Native Agent/Task and skills may be used in this mode; Workflow, TeamCreate
 and starting another main from Bash stay blocked while the pool is running.
 Existing caller deny/ask rules and sandbox settings are not removed, and this
 mode does not waive a task's protection or approval rules.
+Tool names differ between clients: these rules cover the client's own
+subagent, workflow and team features under whatever names it gives them.
